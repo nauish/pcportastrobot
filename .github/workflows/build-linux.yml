@@ -1,6 +1,8 @@
 name: Build Native Linux x64 Release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       tests_only:
@@ -9,13 +11,13 @@ on:
         required: false
         default: false
       release_tag:
-        description: "Optional GitHub Release tag to attach the Linux tarball to (e.g. v1.2.25)"
+        description: "Optional GitHub Release tag to attach the Linux tarball to (e.g. v1.2.41-cpu-opt.1)"
         required: false
         default: ""
       version:
-        description: "Package version string (e.g. 1.2.25)"
+        description: "Package version string (e.g. 1.2.41-cpu-opt.1)"
         required: false
-        default: "1.2.41"
+        default: "1.2.41-cpu-opt.1"
 
 permissions:
   contents: write
@@ -39,7 +41,7 @@ jobs:
       - name: Publish launcher UI when running launcher-only validation
         if: ${{ inputs.tests_only }}
         env:
-          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version }}
+          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version || '1.2.41-cpu-opt.1' }}
         run: bash Tools/linux/publish-gui.sh
       - name: Upload validated launcher-only build
         if: ${{ inputs.tests_only }}
@@ -178,7 +180,7 @@ jobs:
 
       - name: Publish self-contained Avalonia Linux GUI
         env:
-          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version }}
+          ASTROHYBRID_PACKAGE_VERSION: ${{ inputs.version || '1.2.41-cpu-opt.1' }}
         run: |
           chmod +x Tools/linux/*.sh
           Tools/linux/publish-gui.sh
@@ -222,7 +224,7 @@ jobs:
 
       - name: Assemble, verify, and archive Linux x64 release
         env:
-          VER: ${{ inputs.version }}
+          VER: ${{ inputs.version || '1.2.41-cpu-opt.1' }}
         run: |
           set -euo pipefail
           STAGE="dist/stage"

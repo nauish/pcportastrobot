@@ -275,6 +275,26 @@ def cmd_run(args: argparse.Namespace) -> int:
         # Run Kyty's upload DMA on an async compute queue (Linux patch 0004): RADV exposes no
         # transfer-only queue, so it was off on AMD. ~+7% at 4K. KYTY_UPLOAD_DMA_COMPUTE=0 (or --env) opts out.
         env.setdefault("KYTY_UPLOAD_DMA_COMPUTE", "1")
+        # CPU bottleneck optimizations (int22 backports + PR #528/#548/#591).
+        # Set ASTROHYBRID_CPU_OPT=0 to disable all, or override any individual switch via env/--env.
+        if env.get("ASTROHYBRID_CPU_OPT") != "0":
+            env.setdefault("KYTY_STATIC_ONCE_FAST", "1")
+            env.setdefault("KYTY_POP_READY_FAST", "1")
+            env.setdefault("KYTY_LAZY_FIND_BUFFER", "1")
+            env.setdefault("KYTY_SKIP_TARGETS_MEMO", "1")
+            env.setdefault("KYTY_REBIND_LEAN", "1")
+            env.setdefault("KYTY_DMA_BARRIER_BATCH", "1")
+            env.setdefault("KYTY_CERT_COUNT_LAZY", "1")
+            env.setdefault("KYTY_CERT_PREFETCH", "2")
+            env.setdefault("KYTY_CLEAN_UNTOUCHED_RANGES", "1")
+            env.setdefault("KYTY_BK_HANDOVER", "1")
+            env.setdefault("KYTY_TRACKER_LOCKFREE_DIRTY", "1")
+            env.setdefault("KYTY_TRACKER_DIRTY_WALK", "1")
+            env.setdefault("KYTY_GPU_HAZARD", "3")
+            env.setdefault("KYTY_ASYNC_UPLOAD_TUNING", "3")
+            env.setdefault("KYTY_BUFFER_GROWTH_RESERVE", "1")
+            env.setdefault("KYTY_PIPELINE_CACHE_HIT_PROBE", "1")
+            env.setdefault("KYTY_BINDING_MEMO_TWO_WAY", "1")
     for name, value in args.env:
         env[name] = value
     if args.hybrid:

@@ -1,0 +1,502 @@
+From 6cb49550a809f8f2f3a9ea34a8fb0447ebdda95c Mon Sep 17 00:00:00 2001
+From: LLMLevi <368773057+LLMLevi@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:13:05 -0500
+Subject: [PATCH] fix(pipeline-cache): probe driver-cache hits before marking
+ periodic saver dirty
+
+Background graphics builds (KYTY_PIPELINE_SKIP / PrefetchState), startup
+compute prewarming (ComputePrewarm), software RT background builds
+(RtState), utility compute pipelines (CreateUtilityPipeline), ineligible
+fast-first builds, and non-fast-first synchronous builds previously
+called NotePipelineCreated() unconditionally without probing
+VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT.
+
+On warm runs, hundreds of 100% driver-cache hits incremented
+DriverCacheSaver::created past min_new, triggering repeated periodic
+vkGetPipelineCacheData snapshots of the ~180+ MiB cache. On AMD Radeon
+drivers, vkGetPipelineCacheData holds the internal VkPipelineCache lock
+across the entire 280-550 ms serialization while driver-serialized header
+metadata defeats byte-for-byte DriverCacheFileMatches, causing an
+additional 125-185 ms full rewrite even when zero new pipelines were
+compiled.
+
+Add CreateGraphicsWithDriverCache / CreateComputeWithDriverCache using
+the same vendor/known-key probe policy as FastFirstState (controlled by
+KYTY_PIPELINE_CACHE_HIT_PROBE, default 1; =0 restores legacy behavior),
+and skip rewriting an already-loaded on-disk driver cache on exit when
+zero new pipelines were compiled during the session while still sealing
+and flushing known pipeline keys.
+---
+ .../renderer/pipeline/pipelineCache.cpp       | 185 ++++++++++++++----
+ .../renderer/pipeline/pipelineCache.h         |   6 +
+ .../renderer/pipeline/pipelineFastFirst.h     |  34 ++++
+ tests/PipelineFastFirstTests.cpp              |  34 ++++
+ 4 files changed, 216 insertions(+), 43 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index ed4cf596..9be6101e 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -4200,7 +4200,8 @@ struct PipelineCache::FastFirstState {
+ 	      drain_ms(FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_DRAIN_S", 5) * 1000ull),
+ 	      probe_supported(owner.m_graphics.pipeline_creation_cache_control_enabled),
+ 	      probe_all(FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_PROBE",
+-	                                owner.m_graphics.GetPhysicalDeviceProperties().vendorID == 0x1002) != 0),
++	                                DefaultProbeAllForVendor(
++	                                    owner.m_graphics.GetPhysicalDeviceProperties().vendorID)) != 0),
+ 	      reporter([this](std::stop_token stop) { Report(stop); }) {}
+ 	FastFirstState(const FastFirstState&)            = delete;
+ 	FastFirstState& operator=(const FastFirstState&) = delete;
+@@ -4241,7 +4242,15 @@ struct PipelineCache::FastFirstState {
+ 	vk::Result CreateGraphics(const vk::GraphicsPipelineCreateInfo& info, GraphicsContent& content,
+ 	                          vk::Pipeline* pipeline, GraphicsFast& out) {
+ 		auto&      device = cache.m_graphics.device;
+-		const auto plain  = [&] {
++		const auto plain  = [&](bool may_probe_hit) {
++			if (may_probe_hit) {
++				uint64_t   probe_ns = 0;
++				const auto result =
++				    cache.CreateGraphicsWithDriverCache(info, content.key, pipeline, out.cache_hit, &probe_ns);
++				counters.probe_ns.fetch_add(probe_ns, std::memory_order_relaxed);
++				if (out.cache_hit) counters.cache_hits.fetch_add(1, std::memory_order_relaxed);
++				return result;
++			}
+ 			const auto result = device.createGraphicsPipelines(cache.m_driver_cache, 1, &info, nullptr, pipeline);
+ 			if (result == vk::Result::eSuccess) cache.NoteKnownPipeline(content.key);
+ 			return result;
+@@ -4251,8 +4260,9 @@ struct PipelineCache::FastFirstState {
+ 		                    ? content.snapshot
+ 		                    : std::shared_ptr<GraphicsPipelineSnapshot>(GraphicsPipelineSnapshot::Capture(info));
+ 		if (snapshot == nullptr) {
+-			counters.ineligible.fetch_add(1, std::memory_order_relaxed);
+-			return plain();
++			const auto result = plain(true);
++			if (!out.cache_hit) counters.ineligible.fetch_add(1, std::memory_order_relaxed);
++			return result;
+ 		}
+ 		const bool known = cache.IsKnownPipeline(content.key);
+ 		if (probe_supported && (probe_all || known)) {
+@@ -4275,7 +4285,7 @@ struct PipelineCache::FastFirstState {
+ 		}
+ 		if (!scheduler.TryReserve()) {
+ 			counters.cap_fallbacks.fetch_add(1, std::memory_order_relaxed);
+-			return plain();
++			return plain(false);
+ 		}
+ 		// No driver cache: the unoptimized pipeline would otherwise be stored in it. The
+ 		// optimized build fills the cache.
+@@ -4293,7 +4303,7 @@ struct PipelineCache::FastFirstState {
+ 			counters.fast_failed.fetch_add(1, std::memory_order_relaxed);
+ 			if (*pipeline != nullptr) device.destroyPipeline(*pipeline, nullptr);
+ 			*pipeline = nullptr;
+-			return plain();
++			return plain(false);
+ 		}
+ 		out.snapshot = std::move(snapshot);
+ 		out.fast_ns  = CompileClockNs() - begin;
+@@ -4306,7 +4316,15 @@ struct PipelineCache::FastFirstState {
+ 	vk::Result CreateCompute(const vk::ComputePipelineCreateInfo& info, uint64_t key, vk::Pipeline* pipeline,
+ 	                         ComputeFast& out) {
+ 		auto&      device = cache.m_graphics.device;
+-		const auto plain  = [&] {
++		const auto plain  = [&](bool may_probe_hit) {
++			if (may_probe_hit) {
++				uint64_t   probe_ns = 0;
++				const auto result =
++				    cache.CreateComputeWithDriverCache(info, key, pipeline, out.cache_hit, &probe_ns);
++				counters.probe_ns.fetch_add(probe_ns, std::memory_order_relaxed);
++				if (out.cache_hit) counters.cache_hits.fetch_add(1, std::memory_order_relaxed);
++				return result;
++			}
+ 			const auto result = device.createComputePipelines(cache.m_driver_cache, 1, &info, nullptr, pipeline);
+ 			if (result == vk::Result::eSuccess) cache.NoteKnownPipeline(key);
+ 			return result;
+@@ -4314,8 +4332,9 @@ struct PipelineCache::FastFirstState {
+ 		NoteSeen();
+ 		auto snapshot = ComputeSnapshot::Capture(info);
+ 		if (snapshot == nullptr) {
+-			counters.ineligible.fetch_add(1, std::memory_order_relaxed);
+-			return plain();
++			const auto result = plain(true);
++			if (!out.cache_hit) counters.ineligible.fetch_add(1, std::memory_order_relaxed);
++			return result;
+ 		}
+ 		const bool known = cache.IsKnownPipeline(key);
+ 		if (probe_supported && (probe_all || known)) {
+@@ -4338,7 +4357,7 @@ struct PipelineCache::FastFirstState {
+ 		}
+ 		if (!scheduler.TryReserve()) {
+ 			counters.cap_fallbacks.fetch_add(1, std::memory_order_relaxed);
+-			return plain();
++			return plain(false);
+ 		}
+ 		auto fast_info = info;
+ 		fast_info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+@@ -4351,7 +4370,7 @@ struct PipelineCache::FastFirstState {
+ 			counters.fast_failed.fetch_add(1, std::memory_order_relaxed);
+ 			if (*pipeline != nullptr) device.destroyPipeline(*pipeline, nullptr);
+ 			*pipeline = nullptr;
+-			return plain();
++			return plain(false);
+ 		}
+ 		out.snapshot = std::move(snapshot);
+ 		out.fast_ns  = CompileClockNs() - begin;
+@@ -4586,16 +4605,16 @@ struct PipelineCache::PrefetchState {
+ 			    Profiler::SetThreadName("PipelineCompiler");
+ 			    Result result {std::make_unique<Pipeline>()};
+ 			    result.optional_origin = optional;
+-			    const auto begin = CompileClockNs();
++			    const auto begin      = CompileClockNs();
++			    bool       cache_hit  = false;
++			    const bool need_key   = cache.m_known != nullptr || cache.m_journal != nullptr;
+ 			    GraphicsPipelineCreateHook keyed_hook;
+-			    if (cache.m_known != nullptr || cache.m_journal != nullptr) {
++			    if (need_key || (cache.m_driver_cache != nullptr && DriverCacheHitProbeEnabled())) {
+ 				    keyed_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 				                     std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+-					    result.content    = DescribeGraphicsPipeline(info, layout_signature);
+-					    const auto made   = cache.m_graphics.device.createGraphicsPipelines(
+-                            cache.m_driver_cache, 1, &info, nullptr, pipeline);
+-					    if (made == vk::Result::eSuccess) cache.NoteKnownPipeline(result.content.key);
+-					    return made;
++					    if (need_key) result.content = DescribeGraphicsPipeline(info, layout_signature);
++					    return cache.CreateGraphicsWithDriverCache(info, result.content.key, pipeline,
++					                                               cache_hit);
+ 				    };
+ 			    }
+ 			    CreatePipelineInternal(cache.m_graphics, *result.pipeline, key.rendering,
+@@ -4612,7 +4631,7 @@ struct PipelineCache::PrefetchState {
+ 			        .id = programs.vertex[0].id, .id2 = pixel_copy ? programs.pixel.id : 0,
+ 			        .pipeline_ns = result.compile_ns, .total_ns = result.compile_ns,
+ 			        .detail = "prefetch-worker"});
+-			    cache.NotePipelineCreated(result.compile_ns);
++			    if (!cache_hit) cache.NotePipelineCreated(result.compile_ns);
+ 			    return result;
+ 		    });
+ 		auto future = task->get_future();
+@@ -4687,6 +4706,7 @@ struct PipelineCache::RtState {
+ 		uint64_t                  ns          = 0;
+ 		uint64_t                  shader_hash = 0;
+ 		uint64_t                  program_id  = 0;
++		bool                      cache_hit   = false;
+ 	};
+ 	struct Job {
+ 		std::shared_future<std::shared_ptr<Built>> future;
+@@ -4698,11 +4718,12 @@ struct PipelineCache::RtState {
+ 		bool                                       logged_skip  = false;
+ 	};
+ 	struct BuildContext {
+-		PipelineCache*                cache  = nullptr;
+-		const ShaderComputeInputInfo* info   = nullptr;
+-		vk::ShaderModule              module = nullptr;
+-		Built*                        built  = nullptr;
+-		vk::Result                    result = vk::Result::eSuccess;
++		PipelineCache*                    cache  = nullptr;
++		const ShaderComputeInputInfo*     info   = nullptr;
++		vk::ShaderModule                  module = nullptr;
++		Built*                            built  = nullptr;
++		const ComputePipelineCreateHook*  hook   = nullptr;
++		vk::Result                        result = vk::Result::eSuccess;
+ 	};
+ 
+ 	static uint32_t WaitBudgetMs() {
+@@ -4729,7 +4750,7 @@ struct PipelineCache::RtState {
+ 		try {
+ 			context.built->pipeline = std::make_unique<Pipeline>();
+ 			CreatePipelineInternal(context.cache->m_graphics, *context.built->pipeline, *context.info,
+-			                       context.module, context.cache->m_driver_cache, nullptr,
++			                       context.module, context.cache->m_driver_cache, context.hook,
+ 			                       &context.result);
+ 		} catch (const std::exception& error) {
+ 			context.built->error = error.what();
+@@ -4742,7 +4763,7 @@ struct PipelineCache::RtState {
+ 		// Builds without exceptions (the Linux build): failures come back in context.result.
+ 		context.built->pipeline = std::make_unique<Pipeline>();
+ 		CreatePipelineInternal(context.cache->m_graphics, *context.built->pipeline, *context.info, context.module,
+-		                       context.cache->m_driver_cache, nullptr, &context.result);
++		                       context.cache->m_driver_cache, context.hook, &context.result);
+ #endif
+ 	}
+ 
+@@ -4774,7 +4795,11 @@ struct PipelineCache::RtState {
+                 built->program_id  = id;
+                 HangWatchdog::Scope compile("rt-compute-pipeline", shader_hash, id);
+                 const auto          begin = CompileClockNs();
+-                BuildContext        context {&cache, info.get(), module, built.get()};
++                ComputePipelineCreateHook hook = [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline* out) {
++                    const uint64_t key = cache.m_known != nullptr ? ComputePipelineKey(create) : 0;
++                    return cache.CreateComputeWithDriverCache(create, key, out, built->cache_hit);
++                };
++                BuildContext        context {&cache, info.get(), module, built.get(), &hook};
+                 const auto fault = Common::CallCatchingStructuredException(&BuildSafely, &context);
+                 built->ns        = CompileClockNs() - begin;
+                 if (fault != 0) {
+@@ -4836,7 +4861,7 @@ struct PipelineCache::RtState {
+ 			                          .total_ns    = built.ns,
+ 			                          .detail      = "rt-background"});
+ 		}
+-		cache.NotePipelineCreated(built.ns);
++		if (!built.cache_hit) cache.NotePipelineCreated(built.ns);
+ 		PipelineCacheLog("Software RT pipeline of compute shader 0x{:016x} built in {:.0f} ms, ready {} ms "
+ 		                 "after it was first needed",
+ 		                 job.shader_hash, static_cast<double>(built.ns) / 1.0e6, waited_ms);
+@@ -5001,11 +5026,12 @@ struct PipelineCache::ComputePrewarm {
+ 				return;
+ 			}
+ 		}
+-		auto                      pipeline = std::make_unique<Pipeline>();
+-		uint64_t                  key      = 0;
+-		ComputePipelineCreateHook hook     = [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline* out) {
++		auto                      pipeline  = std::make_unique<Pipeline>();
++		uint64_t                  key       = 0;
++		bool                      cache_hit = false;
++		ComputePipelineCreateHook hook      = [&](const vk::ComputePipelineCreateInfo& create, vk::Pipeline* out) {
+             key = cache.m_known != nullptr ? ComputePipelineKey(create) : 0;
+-            return cache.m_graphics.device.createComputePipelines(cache.m_driver_cache, 1, &create, nullptr, out);
++            return cache.CreateComputeWithDriverCache(create, key, out, cache_hit);
+ 		};
+ 		vk::Result          result = vk::Result::eSuccess;
+ 		const auto          begin  = CompileClockNs();
+@@ -5017,7 +5043,7 @@ struct PipelineCache::ComputePrewarm {
+ 			return;
+ 		}
+ 		cache.NoteKnownPipeline(key);
+-		cache.NotePipelineCreated(ns);
++		if (!cache_hit) cache.NotePipelineCreated(ns);
+ 		g_compile_totals.prewarm_ns.fetch_add(ns, std::memory_order_relaxed);
+ 		Common::LockGuard lock(cache.m_mutex);
+ 		if (cache.m_compute_pipelines.contains(id)) {
+@@ -6205,10 +6231,74 @@ void PipelineCache::NotePipelineCreated(uint64_t create_ns) {
+ 	}
+ }
+ 
+-vk::Result PipelineCache::CreateUtilityPipeline(const vk::ComputePipelineCreateInfo& info, vk::Pipeline* pipeline) {
+-	const auto begin = CompileClockNs();
++vk::Result PipelineCache::CreateGraphicsWithDriverCache(const vk::GraphicsPipelineCreateInfo& info, uint64_t key,
++                                                        vk::Pipeline* pipeline, bool& cache_hit,
++                                                        uint64_t* probe_ns) {
++	cache_hit          = false;
++	const bool known   = IsKnownPipeline(key);
++	const bool probe_all =
++	    FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_PROBE",
++	                    DefaultProbeAllForVendor(m_graphics.GetPhysicalDeviceProperties().vendorID)) != 0;
++	if (ShouldProbeDriverCacheHit(DriverCacheHitProbeEnabled(), m_driver_cache != nullptr,
++	                              m_graphics.pipeline_creation_cache_control_enabled, probe_all, known)) {
++		auto probe_info = info;
++		probe_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
++		vk::Pipeline cached      = nullptr;
++		const auto   probe_begin = CompileClockNs();
++		const auto   probed =
++		    m_graphics.device.createGraphicsPipelines(m_driver_cache, 1, &probe_info, nullptr, &cached);
++		if (probe_ns != nullptr) *probe_ns = CompileClockNs() - probe_begin;
++		if (probed == vk::Result::eSuccess && cached != nullptr) {
++			cache_hit = true;
++			*pipeline = cached;
++			NoteKnownPipeline(key);
++			return probed;
++		}
++		if (cached != nullptr) m_graphics.device.destroyPipeline(cached, nullptr);
++		if (known) g_compile_totals.known_misses.fetch_add(1, std::memory_order_relaxed);
++	}
++	const auto result = m_graphics.device.createGraphicsPipelines(m_driver_cache, 1, &info, nullptr, pipeline);
++	if (result == vk::Result::eSuccess) NoteKnownPipeline(key);
++	return result;
++}
++
++vk::Result PipelineCache::CreateComputeWithDriverCache(const vk::ComputePipelineCreateInfo& info, uint64_t key,
++                                                       vk::Pipeline* pipeline, bool& cache_hit,
++                                                       uint64_t* probe_ns) {
++	cache_hit          = false;
++	const bool known   = IsKnownPipeline(key);
++	const bool probe_all =
++	    FastFirstEnvU64("KYTY_PIPELINE_FAST_FIRST_PROBE",
++	                    DefaultProbeAllForVendor(m_graphics.GetPhysicalDeviceProperties().vendorID)) != 0;
++	if (ShouldProbeDriverCacheHit(DriverCacheHitProbeEnabled(), m_driver_cache != nullptr,
++	                              m_graphics.pipeline_creation_cache_control_enabled, probe_all, known)) {
++		auto probe_info = info;
++		probe_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
++		vk::Pipeline cached      = nullptr;
++		const auto   probe_begin = CompileClockNs();
++		const auto   probed =
++		    m_graphics.device.createComputePipelines(m_driver_cache, 1, &probe_info, nullptr, &cached);
++		if (probe_ns != nullptr) *probe_ns = CompileClockNs() - probe_begin;
++		if (probed == vk::Result::eSuccess && cached != nullptr) {
++			cache_hit = true;
++			*pipeline = cached;
++			NoteKnownPipeline(key);
++			return probed;
++		}
++		if (cached != nullptr) m_graphics.device.destroyPipeline(cached, nullptr);
++		if (known) g_compile_totals.known_misses.fetch_add(1, std::memory_order_relaxed);
++	}
+ 	const auto result = m_graphics.device.createComputePipelines(m_driver_cache, 1, &info, nullptr, pipeline);
+-	if (result == vk::Result::eSuccess) {
++	if (result == vk::Result::eSuccess) NoteKnownPipeline(key);
++	return result;
++}
++
++vk::Result PipelineCache::CreateUtilityPipeline(const vk::ComputePipelineCreateInfo& info, vk::Pipeline* pipeline) {
++	const auto begin     = CompileClockNs();
++	bool       cache_hit = false;
++	const auto key       = m_known != nullptr ? ComputePipelineKey(info) : 0;
++	const auto result    = CreateComputeWithDriverCache(info, key, pipeline, cache_hit);
++	if (result == vk::Result::eSuccess && !cache_hit) {
+ 		NotePipelineCreated(CompileClockNs() - begin);
+ 	}
+ 	return result;
+@@ -6345,8 +6435,14 @@ void PipelineCache::Save() {
+ 	if (m_driver_cache == nullptr) {
+ 		return;
+ 	}
+-	if (m_saver != nullptr && m_saver->saved_created != 0 &&
+-	    m_saver->created.load(std::memory_order_acquire) == m_saver->saved_created) {
++	if (m_saver != nullptr &&
++	    !DriverCacheExitNeedsWrite(DriverCacheHitProbeEnabled(), m_driver_cache_loaded,
++	                               m_saver->saved_created,
++	                               m_saver->created.load(std::memory_order_acquire))) {
++		if (m_known != nullptr) {
++			m_known->Seal();
++			m_known->Flush();
++		}
+ 		PipelineCacheLog("Vulkan pipeline cache: no new pipelines since the last save");
+ 	} else if (WriteDriverCache(false) == 0) {
+ 		return;
+@@ -7711,13 +7807,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(
+ 			if (keyed) content = DescribeGraphicsPipeline(info, layout_signature);
+ 			return m_fast_first->CreateGraphics(info, content, pipeline, fast_result);
+ 		};
+-	} else if (keyed && !prefetched) {
++	} else if ((keyed || (m_driver_cache != nullptr && DriverCacheHitProbeEnabled())) && !prefetched) {
+ 		library_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 		                   std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+-			content           = DescribeGraphicsPipeline(info, layout_signature);
+-			const auto result = m_graphics.device.createGraphicsPipelines(m_driver_cache, 1, &info, nullptr, pipeline);
+-			if (result == vk::Result::eSuccess) NoteKnownPipeline(content.key);
+-			return result;
++			if (keyed) content = DescribeGraphicsPipeline(info, layout_signature);
++			return CreateGraphicsWithDriverCache(info, content.key, pipeline, fast_result.cache_hit);
+ 		};
+ 	}
+ 	if (m_library != nullptr) {
+@@ -7866,6 +7960,11 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
+ 			return m_fast_first->CreateCompute(info, m_known != nullptr ? ComputePipelineKey(info) : 0,
+ 			                                   pipeline, fast_result);
+ 		};
++	} else if (m_driver_cache != nullptr && DriverCacheHitProbeEnabled()) {
++		fast_hook = [&](const vk::ComputePipelineCreateInfo& info, vk::Pipeline* pipeline) {
++			return CreateComputeWithDriverCache(info, m_known != nullptr ? ComputePipelineKey(info) : 0,
++			                                    pipeline, fast_result.cache_hit);
++		};
+ 	}
+ 	CreatePipelineInternal(m_graphics, *cached, input_info, compute_program.module, m_driver_cache,
+ 	                       fast_hook ? &fast_hook : nullptr);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 76ed8edf..a97076fe 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -511,6 +511,12 @@ private:
+ 	// written, 0 on failure, or UINT64_MAX for a periodic save skipped over the size cap.
+ 	uint64_t WriteDriverCache(bool periodic);
+ 	void     NotePipelineCreated(uint64_t create_ns);
++	vk::Result CreateGraphicsWithDriverCache(const vk::GraphicsPipelineCreateInfo& info, uint64_t key,
++	                                         vk::Pipeline* pipeline, bool& cache_hit,
++	                                         uint64_t* probe_ns = nullptr);
++	vk::Result CreateComputeWithDriverCache(const vk::ComputePipelineCreateInfo& info, uint64_t key,
++	                                        vk::Pipeline* pipeline, bool& cache_hit,
++	                                        uint64_t* probe_ns = nullptr);
+ 	// Background compile finished: swaps `optimized` in for the linked pipeline cached under `key`.
+ 	void ReplaceLinkedPipeline(const GraphicsPipelineKey* key, vk::Pipeline linked,
+ 	                           vk::Pipeline optimized);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+index 009a4662..c1469fa8 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
+@@ -61,6 +61,40 @@ namespace Libs::Graphics {
+ [[nodiscard]] inline bool PipelineFastFirstRequested(uint32_t vendor_id) {
+ 	return FastFirstForVendor(std::getenv("KYTY_PIPELINE_FAST_FIRST"), vendor_id);
+ }
++
++[[nodiscard]] inline bool DefaultProbeAllForVendor(uint32_t vendor_id) noexcept {
++	return vendor_id == 0x1002u;
++}
++
++// KYTY_PIPELINE_CACHE_HIT_PROBE (default 1): background, prewarm, utility, ineligible and
++// non-fast-first pipeline builds probe m_driver_cache with
++// VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT under the same vendor/known-key rule as
++// FastFirstState, so driver-cache hits do not falsely mark DriverCacheSaver dirty and trigger
++// redundant multi-hundred-millisecond vkGetPipelineCacheData serializations and disk writes.
++[[nodiscard]] inline bool ParseDriverCacheHitProbe(const char* value) noexcept {
++	if (value == nullptr || *value == '\0') return true;
++	char*      end    = nullptr;
++	const auto parsed = std::strtoull(value, &end, 10);
++	return end == value ? true : parsed != 0;
++}
++
++[[nodiscard]] inline bool DriverCacheHitProbeEnabled() noexcept {
++	return ParseDriverCacheHitProbe(std::getenv("KYTY_PIPELINE_CACHE_HIT_PROBE"));
++}
++
++[[nodiscard]] inline bool ShouldProbeDriverCacheHit(bool hit_probe_enabled, bool has_driver_cache,
++                                                    bool cache_control_supported, bool probe_all,
++                                                    bool known) noexcept {
++	return hit_probe_enabled && has_driver_cache && cache_control_supported && (probe_all || known);
++}
++
++[[nodiscard]] inline bool DriverCacheExitNeedsWrite(bool hit_probe_enabled, bool driver_cache_loaded,
++                                                    uint64_t saved_created, uint64_t created) noexcept {
++	if (created != saved_created) return true;
++	if (saved_created != 0) return false;
++	return !(hit_probe_enabled && driver_cache_loaded);
++}
++
+ [[nodiscard]] inline uint64_t FastFirstNowNs() {
+ 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                 std::chrono::steady_clock::now().time_since_epoch())
+diff --git a/tests/PipelineFastFirstTests.cpp b/tests/PipelineFastFirstTests.cpp
+index 89bbfe39..62ba9546 100644
+--- a/tests/PipelineFastFirstTests.cpp
++++ b/tests/PipelineFastFirstTests.cpp
+@@ -208,6 +208,40 @@ int main() {
+ 		CHECK(FormatPipelineStats(lower, now, 0, 10.0).find("gfx 0 (hit 0") != std::string::npos);
+ 	}
+ 
++	// Driver-cache hit probe and unchanged exit-save policy (KYTY_PIPELINE_CACHE_HIT_PROBE).
++	{
++		CHECK(DefaultProbeAllForVendor(0x1002u));
++		CHECK(!DefaultProbeAllForVendor(0x10deu));
++		CHECK(!DefaultProbeAllForVendor(0x8086u));
++
++		CHECK(ParseDriverCacheHitProbe(nullptr));
++		CHECK(ParseDriverCacheHitProbe(""));
++		CHECK(ParseDriverCacheHitProbe("1"));
++		CHECK(ParseDriverCacheHitProbe("2"));
++		CHECK(ParseDriverCacheHitProbe("invalid"));
++		CHECK(!ParseDriverCacheHitProbe("0"));
++
++		// Hit probe requires the switch, an active driver cache, cache-control support, and either
++		// probe_all (AMD default) or a known key (NVIDIA/Intel warm cache).
++		CHECK(ShouldProbeDriverCacheHit(true, true, true, true, false));
++		CHECK(ShouldProbeDriverCacheHit(true, true, true, false, true));
++		CHECK(!ShouldProbeDriverCacheHit(true, true, true, false, false));
++		CHECK(!ShouldProbeDriverCacheHit(false, true, true, true, true));
++		CHECK(!ShouldProbeDriverCacheHit(true, false, true, true, true));
++		CHECK(!ShouldProbeDriverCacheHit(true, true, false, true, true));
++
++		// Exit save skips rewriting an already-loaded on-disk cache when zero new pipelines compiled,
++		// still writes an initial empty-disk cache or any newly compiled pipelines, and preserves
++		// legacy behavior when hit probing is switched off.
++		CHECK(!DriverCacheExitNeedsWrite(true, true, 0, 0));
++		CHECK(DriverCacheExitNeedsWrite(false, true, 0, 0));
++		CHECK(DriverCacheExitNeedsWrite(true, false, 0, 0));
++		CHECK(DriverCacheExitNeedsWrite(true, true, 0, 1));
++		CHECK(!DriverCacheExitNeedsWrite(true, true, 5, 5));
++		CHECK(!DriverCacheExitNeedsWrite(false, false, 5, 5));
++		CHECK(DriverCacheExitNeedsWrite(true, true, 5, 6));
++	}
++
+ 	if (g_failed != 0) {
+ 		std::printf("PipelineFastFirstTests: %d checks failed\n", g_failed);
+ 		return 1;
+-- 
+2.56.1.windows.2
+

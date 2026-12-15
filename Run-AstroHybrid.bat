@@ -34,6 +34,27 @@ if not defined KYTY_DISPATCH_OVERLAP set KYTY_DISPATCH_OVERLAP=0
 rem int22: publish recurrent GPU-written pages ahead of the next guest write.
 if not defined KYTY_READBACK_EAGER_WRITES set KYTY_READBACK_EAGER_WRITES=1
 if not defined KYTY_READBACK_EAGER_PAGES set KYTY_READBACK_EAGER_PAGES=256
+rem CPU bottleneck optimizations (int22 backports + PR #528/#548/#591; ASTROHYBRID_CPU_OPT=0 disables all,
+rem or override any individual switch to 0 for A/B testing).
+if not "%ASTROHYBRID_CPU_OPT%"=="0" (
+  if not defined KYTY_STATIC_ONCE_FAST set KYTY_STATIC_ONCE_FAST=1
+  if not defined KYTY_POP_READY_FAST set KYTY_POP_READY_FAST=1
+  if not defined KYTY_LAZY_FIND_BUFFER set KYTY_LAZY_FIND_BUFFER=1
+  if not defined KYTY_SKIP_TARGETS_MEMO set KYTY_SKIP_TARGETS_MEMO=1
+  if not defined KYTY_REBIND_LEAN set KYTY_REBIND_LEAN=1
+  if not defined KYTY_DMA_BARRIER_BATCH set KYTY_DMA_BARRIER_BATCH=1
+  if not defined KYTY_CERT_COUNT_LAZY set KYTY_CERT_COUNT_LAZY=1
+  if not defined KYTY_CERT_PREFETCH set KYTY_CERT_PREFETCH=2
+  if not defined KYTY_CLEAN_UNTOUCHED_RANGES set KYTY_CLEAN_UNTOUCHED_RANGES=1
+  if not defined KYTY_BK_HANDOVER set KYTY_BK_HANDOVER=1
+  if not defined KYTY_TRACKER_LOCKFREE_DIRTY set KYTY_TRACKER_LOCKFREE_DIRTY=1
+  if not defined KYTY_TRACKER_DIRTY_WALK set KYTY_TRACKER_DIRTY_WALK=1
+  if not defined KYTY_GPU_HAZARD set KYTY_GPU_HAZARD=3
+  if not defined KYTY_ASYNC_UPLOAD_TUNING set KYTY_ASYNC_UPLOAD_TUNING=3
+  if not defined KYTY_BUFFER_GROWTH_RESERVE set KYTY_BUFFER_GROWTH_RESERVE=1
+  if not defined KYTY_PIPELINE_CACHE_HIT_PROBE set KYTY_PIPELINE_CACHE_HIT_PROBE=1
+  if not defined KYTY_BINDING_MEMO_TWO_WAY set KYTY_BINDING_MEMO_TWO_WAY=1
+)
 rem Persistent shader and pipeline cache behaviour (verified 2026-11-08; see OVERNIGHT.md): without the title ID the
 rem hybrid never opened Kyty's caches and compiled shaders during play (100-117 ms hitches); with it, no
 rem late compiles and no frame over 80 ms. ASTROHYBRID_SHADER_CACHE=0 turns it off.

@@ -1,0 +1,400 @@
+name: Build Windows x64 Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to attach the Windows zip to (e.g. v1.2.41-cpu-opt.1)"
+        required: false
+        default: ""
+      version:
+        description: "Package version string (e.g. 1.2.41-cpu-opt.1)"
+        required: false
+        default: "1.2.41-cpu-opt.1"
+
+permissions:
+  contents: write
+
+env:
+  PACKAGE_VERSION: ${{ inputs.version || '1.2.41-cpu-opt.1' }}
+
+jobs:
+  build-launcher-win:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build AstroHybrid WPF launcher (Release)
+        shell: pwsh
+        run: |
+          msbuild AstroHybrid.App/AstroHybrid.App.csproj /t:Restore,Rebuild /p:Configuration=Release /nologo /v:m
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild failed" }
+
+      - name: Audit managed dependencies
+        shell: pwsh
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File Tests/test_managed_dependencies.ps1 -AppDir AstroHybrid.App/bin/Release
+          if ($LASTEXITCODE -ne 0) { throw "Managed dependency audit failed" }
+
+      - name: Run WPF launcher unit tests
+        shell: pwsh
+        run: |
+          dotnet test Tests/AstroHybrid.App.Tests/AstroHybrid.App.Tests.csproj -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { throw "WPF launcher tests failed" }
+
+      - name: Stage launcher files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/launcher | Out-Null
+          Get-ChildItem AstroHybrid.App/bin/Release -File | Where-Object { $_.Extension -in '.exe', '.dll' } | Copy-Item -Destination dist/launcher
+          $config = "AstroHybrid.App/obj/Release/AstroHybrid.exe.config"
+          if (-not (Test-Path $config)) { $config = "AstroHybrid.App/bin/Release/AstroHybrid.exe.config" }
+          Copy-Item $config dist/launcher/AstroHybrid.exe.config
+
+      - name: Upload Windows launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-launcher
+          retention-days: 1
+          path: dist/launcher/
+
+  build-anyps5-win:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download WinLibs GCC 15.2.0 (UCRT)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-14.0.0-ucrt-r7/winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip'
+          New-Item -ItemType Directory -Force Tools/dl | Out-Null
+          curl.exe -sSfL --retry 3 -o Tools/dl/winlibs.zip $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download WinLibs" }
+          & "C:\Program Files\7-Zip\7z.exe" x Tools/dl/winlibs.zip "-oTools/winlibs" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract WinLibs" }
+          Remove-Item Tools/dl/winlibs.zip -Force
+
+      - name: Clone and patch AnyPS5
+        shell: pwsh
+        run: |
+          $commit = '319621ba2e578bd053b0baba2877fe70520e0737'
+          git clone --no-checkout --filter=blob:none https://github.com/boykopovar/AnyPS5.git Tools/AnyPS5
+          git -C Tools/AnyPS5 fetch --filter=blob:none origin $commit
+          git -C Tools/AnyPS5 checkout -B astrobot $commit
+          $patches = @(Get-ChildItem -LiteralPath Source/anyps5 -Filter '*.patch' -File | Sort-Object Name)
+          foreach ($p in $patches) {
+            Write-Host "== applying $($p.Name)"
+            git -C Tools/AnyPS5 -c user.name=ci -c user.email=ci@localhost am --3way $p.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Patch failed: $($p.Name)" }
+          }
+          git -C Tools/AnyPS5 submodule update --init --recursive --depth 1 -j 8
+          if ($LASTEXITCODE -ne 0) { throw "Submodule update failed" }
+
+      - name: Build AnyPS5 relinker, ps5pkgx, and system libraries
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $env:PATH = "$root\Tools\winlibs\mingw64\bin;C:\Program Files\Git\cmd;C:\Program Files\Git\usr\bin;$env:PATH"
+          $env:SSL_CERT_FILE = 'C:\Program Files\Git\mingw64\etc\ssl\certs\ca-bundle.crt'
+          $py = (Get-Command python).Source -replace '\\', '/'
+          cmake -S Tools/AnyPS5 -B Build/anyps5 -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=gcc `
+            -DCMAKE_CXX_COMPILER=g++ `
+            "-DPython3_EXECUTABLE=$py"
+          if ($LASTEXITCODE -ne 0) { throw "AnyPS5 configure failed" }
+          cmake --build Build/anyps5 --parallel
+          if ($LASTEXITCODE -ne 0) { throw "AnyPS5 build failed" }
+          cmake --build Build/anyps5 --target libs --parallel
+          if ($LASTEXITCODE -ne 0) { throw "AnyPS5 libs build failed" }
+
+      - name: Stage AnyPS5 outputs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/anyps5/tools, dist/anyps5/libs | Out-Null
+          Copy-Item Build/anyps5/core/relinker/relinker.exe dist/anyps5/tools/
+          Copy-Item Build/anyps5/3rdparty/ps5pkg/ps5pkgx.exe dist/anyps5/tools/
+          Copy-Item Build/anyps5/core/libs/libs/*.prx dist/anyps5/libs/
+          Get-ChildItem Build/anyps5/core/libs/libs -Filter '*.dll' -File -ErrorAction SilentlyContinue | Copy-Item -Destination dist/anyps5/libs/
+          Copy-Item Build/anyps5/core/libs/libs/libAstroHybridHost.prx dist/anyps5/astrohybrid_host.dll
+          foreach ($d in 'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll') {
+            Copy-Item "Tools/winlibs/mingw64/bin/$d" dist/anyps5/libs/
+          }
+
+      - name: Upload AnyPS5 Windows outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-anyps5
+          retention-days: 1
+          path: dist/anyps5/
+
+  build-kyty-gpu-win:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Ninja, LLVM 22.1.3, and Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install ninja -y --no-progress | Out-Null
+          # Download and extract LLVM 22.1.3 (matches u59-int21-1.profdata format)
+          New-Item -ItemType Directory -Force C:\ci-tools\llvm | Out-Null
+          curl.exe -sSfL --retry 3 -o C:\ci-tools\llvm.exe "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.3/LLVM-22.1.3-win64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM 22.1.3" }
+          & "C:\Program Files\7-Zip\7z.exe" x C:\ci-tools\llvm.exe "-oC:\ci-tools\llvm" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM 22.1.3" }
+          Remove-Item C:\ci-tools\llvm.exe -Force
+          & "C:\ci-tools\llvm\bin\clang-cl.exe" --version
+
+          # Install LunarG Vulkan SDK
+          curl.exe -sSfL --retry 3 -o C:\ci-tools\vulkan_sdk.exe "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Vulkan SDK" }
+          Start-Process -Wait -FilePath C:\ci-tools\vulkan_sdk.exe -ArgumentList "--accept-licenses","--default-answer","--confirm-command","install"
+          Remove-Item C:\ci-tools\vulkan_sdk.exe -Force
+          $vkDir = Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $vkDir) { throw "Vulkan SDK install not found in C:\VulkanSDK" }
+          Write-Host "Installed Vulkan SDK: $($vkDir.FullName)"
+          "VULKAN_SDK=$($vkDir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download NVIDIA Streamline 2.14.16 and AMD FidelityFX SDK 2.4.0
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force C:\ci-tools\streamline | Out-Null
+          curl.exe -sSfL --retry 3 -o C:\ci-tools\streamline.zip "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Streamline SDK" }
+          & "C:\Program Files\7-Zip\7z.exe" x C:\ci-tools\streamline.zip "-oC:\ci-tools\streamline" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Streamline SDK" }
+          Remove-Item C:\ci-tools\streamline.zip -Force
+
+          git clone --depth 1 --branch v2.4.0 https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git C:\ci-tools\fsr
+          if ($LASTEXITCODE -ne 0) { throw "Failed to clone FidelityFX SDK" }
+
+      - name: Clone and patch KytyPS5
+        shell: pwsh
+        run: |
+          $pin = '744705ee1df4b0acb1af382ff5c32ca4a20aa5f7'
+          git clone --filter=blob:none --no-checkout https://github.com/Jetsku/KytyPS5.git C:\kyty-src
+          git -C C:\kyty-src fetch --filter=blob:none origin $pin
+          git -C C:\kyty-src checkout -f $pin
+          git -C C:\kyty-src submodule update --init --recursive --depth 1 -j 8
+          $patches = @(Get-ChildItem -LiteralPath Source/kyty-hybrid -Filter '*.patch' -File | Sort-Object Name)
+          foreach ($p in $patches) {
+            Write-Host "== applying $($p.Name)"
+            git -C C:\kyty-src -c user.name=ci -c user.email=ci@localhost am --3way --keep-cr $p.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Patch failed: $($p.Name)" }
+          }
+          Write-Host "Kyty patched tree: $(git -C C:\kyty-src rev-parse 'HEAD^{tree}')"
+
+      - name: Configure and build kyty_gpu.dll (Release + ThinLTO + PGO + DLSS/FSR)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 10
+          set "PATH=C:\ci-tools\llvm\bin;%VULKAN_SDK%\Bin;%PATH%"
+          set "SL_DIR=C:/ci-tools/streamline"
+          set "FFX_DIR=C:/ci-tools/fsr/Kits/FidelityFX"
+          set "EXTRA_CMAKE="
+          if exist "C:\ci-tools\streamline\external\ngx-sdk" (
+            set "EXTRA_CMAKE=%EXTRA_CMAKE% -DKYTY_NGX_SDK_DIR=%SL_DIR%/external/ngx-sdk -DKYTY_STREAMLINE_DIR=%SL_DIR%"
+          )
+          if exist "C:\ci-tools\fsr\Kits\FidelityFX" (
+            set "EXTRA_CMAKE=%EXTRA_CMAKE% -DKYTY_FFX_SDK_DIR=%FFX_DIR%"
+          )
+          cmake -S C:\kyty-src -B C:\kyty-build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_C_COMPILER=C:/ci-tools/llvm/bin/clang-cl.exe ^
+            -DCMAKE_CXX_COMPILER=C:/ci-tools/llvm/bin/clang-cl.exe ^
+            -DCMAKE_LINKER=C:/ci-tools/llvm/bin/lld-link.exe ^
+            -DCMAKE_AR=C:/ci-tools/llvm/bin/llvm-lib.exe ^
+            -DKYTY_BUILD_LAUNCHER=OFF -DKYTY_EMULATOR_IPO=ON -DKYTY_CP_DIAGNOSTICS=OFF ^
+            -DKYTY_PGO_USE=C:/kyty-src/tools/pgo/u59-int21-1.profdata ^
+            -DKYTY_BUILD_ORIGIN=Source -DKYTY_MARCH= ^
+            %EXTRA_CMAKE% || exit /b 11
+          powershell -NoProfile -ExecutionPolicy Bypass -File Tools\hybrid\record_kyty_build.ps1 -Command Begin -Source C:\kyty-src -Out C:\kyty-gpu || exit /b 13
+          cmake --build C:\kyty-build --target kyty_emulator --parallel || exit /b 12
+          python -I C:\kyty-src\tools\hybrid\build_kyty_gpu.py C:\kyty-build C:\kyty-gpu || exit /b 14
+          powershell -NoProfile -ExecutionPolicy Bypass -File Tools\hybrid\record_kyty_build.ps1 -Command Finish -Source C:\kyty-src -Out C:\kyty-gpu || exit /b 15
+
+      - name: Generate forwarder shims and stage Kyty + upscaler runtimes
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/kyty/shims, dist/kyty/PipelineLists, dist/kyty/licenses | Out-Null
+          Copy-Item C:\kyty-gpu\kyty_gpu.dll dist/kyty/
+          if (Test-Path C:\kyty-gpu\kyty_gpu.pdb) { Copy-Item C:\kyty-gpu\kyty_gpu.pdb dist/kyty/ }
+          Copy-Item C:\kyty-gpu\.astrobot-kyty.json dist/kyty/
+
+          # Build the 3 Windows forwarder shims (libSceAgc.prx, libSceAgcDriver.prx, libSceVideoOut.prx)
+          python -I Tools/hybrid/build_shims_ci.py C:\kyty-src\src\hybrid\kytyGpuNids.inc C:\ci-tools\llvm\bin dist/kyty/shims
+          if ($LASTEXITCODE -ne 0) { throw "Shim generation failed" }
+          Remove-Item dist/kyty/shims/_shim_work -Recurse -Force
+
+          # Stage u59-preset.json and u59-preset.cmd from Kyty
+          $preset = Get-ChildItem C:\kyty-src\tools -Filter "u59-preset.PPSA21567.json" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($preset) {
+            Copy-Item $preset.FullName dist/kyty/u59-preset.json
+            python -c "import json, pathlib; p = json.loads(pathlib.Path('dist/kyty/u59-preset.json').read_text(encoding='utf-8')); lines = ['@rem Kyty engine preset'] + [f'if not defined {k} set \"{k}={v}\"' for k, v in p.items()]; pathlib.Path('dist/kyty/u59-preset.cmd').write_text('\r\n'.join(lines) + '\r\n', encoding='ascii')"
+          }
+
+          # Stage pipeline list from Kyty if present
+          Get-ChildItem C:\kyty-src -Filter "PPSA21567.kyplst" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {
+            Copy-Item $_.FullName dist/kyty/PipelineLists/PPSA21567.kyplst
+          }
+
+          # Stage NVIDIA Streamline / DLSS / Reflex runtime DLLs
+          foreach ($dll in 'nvngx_dlss.dll', 'nvngx_dlssg.dll', 'NvLowLatencyVk.dll', 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll') {
+            $found = Get-ChildItem C:\ci-tools\streamline -Filter $dll -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'x64' -and $_.FullName -notmatch 'development|debug' } | Select-Object -First 1
+            if (-not $found) { $found = Get-ChildItem C:\ci-tools\streamline -Filter $dll -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1 }
+            if ($found) { Copy-Item $found.FullName dist/kyty/ }
+          }
+          # Stage AMD FidelityFX VK runtime DLLs
+          foreach ($dll in 'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll') {
+            $found = Get-ChildItem C:\ci-tools\fsr -Filter $dll -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { Copy-Item $found.FullName dist/kyty/ }
+          }
+          # Stage SDK licenses
+          $slLic = Get-ChildItem C:\ci-tools\streamline -Filter "license.txt" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($slLic) { Copy-Item $slLic.FullName dist/kyty/licenses/streamline.license.txt }
+          $fsrLic = Get-ChildItem C:\ci-tools\fsr -Filter "LICENSE*" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($fsrLic) { Copy-Item $fsrLic.FullName dist/kyty/licenses/amd_fsr.license.txt }
+
+      - name: Upload Kyty GPU Windows runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-kyty-gpu
+          retention-days: 1
+          path: dist/kyty/
+
+  package-windows-x64:
+    needs: [build-launcher-win, build-anyps5-win, build-kyty-gpu-win]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-launcher
+          path: dist/stage
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-anyps5
+          path: dist/anyps5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-kyty-gpu
+          path: dist/kyty
+
+      - name: Download Intel XeSS 3.0.2 and Noto fonts
+        shell: pwsh
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File Tools/release/get_xess.ps1 -Out dist/kyty
+          if ($LASTEXITCODE -ne 0) { throw "get_xess.ps1 failed" }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File Tools/release/get_fonts.ps1 -Out dist/fonts/noto
+          if ($LASTEXITCODE -ne 0) { throw "get_fonts.ps1 failed" }
+
+      - name: Assemble, verify, and zip Windows x64 package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:PACKAGE_VERSION
+          $name = "AstroBotPC-AstroHybrid-$ver"
+          $stage = (Resolve-Path dist/stage).Path
+          $run = Join-Path $stage 'Build\RunHybrid'
+          $libs = Join-Path $run 'libs'
+          $tools = Join-Path $stage 'tools'
+          $licenses = Join-Path $stage 'licenses'
+          New-Item -ItemType Directory -Force $libs, $tools, $licenses, (Join-Path $run 'PipelineLists'), (Join-Path $run 'anyps5-fonts') | Out-Null
+
+          # Copy launcher scripts, metadata, and repo licenses
+          foreach ($f in 'Run-AstroHybrid.bat', 'Play-AstroBot.bat', 'Run-AstroHybrid-DLSS.bat', 'Run-AstroHybrid-FG.bat', 'recomplauncher.json', 'NOTICE') {
+            if (Test-Path $f) { Copy-Item $f $stage }
+          }
+          if (Test-Path 'Run-AstroHybrid-Linux.sh') {
+            $text = [IO.File]::ReadAllText((Resolve-Path 'Run-AstroHybrid-Linux.sh').Path) -replace "`r`n", "`n"
+            [IO.File]::WriteAllText((Join-Path $stage 'Run-AstroHybrid-Linux.sh'), $text, (New-Object Text.UTF8Encoding $false))
+          }
+          Get-ChildItem licenses -File -ErrorAction SilentlyContinue | Copy-Item -Destination $licenses
+
+          # Copy AnyPS5 tools and system libraries
+          Copy-Item dist/anyps5/tools/* $tools
+          Copy-Item dist/anyps5/libs/* $libs
+          Copy-Item dist/anyps5/astrohybrid_host.dll $run
+
+          # Overwrite the 3 graphics PRXs with the Kyty forwarder shims
+          Copy-Item dist/kyty/shims/* $libs -Force
+
+          # Copy Kyty GPU runtime, upscaler DLLs, presets, and build record
+          Get-ChildItem dist/kyty -File | Copy-Item -Destination $run -Force
+          if (Test-Path dist/kyty/licenses) {
+            Get-ChildItem dist/kyty/licenses -File | Copy-Item -Destination $licenses -Force
+            Get-ChildItem dist/kyty/licenses -File | Copy-Item -Destination $run -Force
+          }
+          if (Test-Path dist/kyty/xess.license.txt) {
+            Copy-Item dist/kyty/xess.license.txt $licenses -Force
+          }
+
+          # Copy pipeline lists
+          if (Test-Path dist/kyty/PipelineLists) {
+            Get-ChildItem dist/kyty/PipelineLists -Filter '*.kyplst' -File | Copy-Item -Destination (Join-Path $run 'PipelineLists') -Force
+          }
+          Get-ChildItem Source/pipeline-lists -Filter '*.kyplst' -File -ErrorAction SilentlyContinue | Copy-Item -Destination (Join-Path $run 'PipelineLists') -Force
+
+          # Copy Noto fonts and OFL licenses
+          Get-ChildItem dist/fonts/noto -File | Where-Object { $_.Extension -in '.ttf', '.ttc' } | Copy-Item -Destination (Join-Path $run 'anyps5-fonts')
+          Get-ChildItem dist/fonts/noto -Filter 'OFL-*.txt' -File | Copy-Item -Destination $licenses
+
+          # Verify Kyty runtime build provenance
+          . Tools/release/kyty_runtime_check.ps1
+          $problems = @(Get-KytyRuntimeProblems (Join-Path $run 'kyty_gpu.dll') (Get-Location).Path (Join-Path $run '.astrobot-kyty.json'))
+          if ($problems.Count -gt 0) {
+            $problems | ForEach-Object { Write-Host "  $_" }
+            throw "kyty_gpu.dll provenance check failed"
+          }
+
+          # Audit staged managed launcher dependencies
+          & powershell -NoProfile -ExecutionPolicy Bypass -File Tests/test_managed_dependencies.ps1 -AppDir $stage
+          if ($LASTEXITCODE -ne 0) { throw "Staged managed dependency audit failed" }
+
+          $zipName = "$name-Windows-x64.zip"
+          $zipPath = Join-Path (Get-Location).Path $zipName
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Encoding ASCII "$zipPath.sha256"
+          Write-Host "$zipName ($('{0:N1}' -f ((Get-Item $zipPath).Length / 1MB)) MB) SHA256=$hash"
+          "ARCHIVE_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload final Windows x64 archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: |
+            ${{ env.ARCHIVE_NAME }}
+            ${{ env.ARCHIVE_NAME }}.sha256
+
+      - name: Attach to GitHub Release (if release_tag specified)
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: gh release upload "$TAG" "$env:ARCHIVE_NAME" --clobber
