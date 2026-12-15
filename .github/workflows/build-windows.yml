@@ -287,6 +287,7 @@ jobs:
         with:
           name: win-kyty-gpu
           retention-days: 1
+          include-hidden-files: true
           path: dist/kyty/
 
   package-windows-x64:
@@ -352,8 +353,8 @@ jobs:
           # Overwrite the 3 graphics PRXs with the Kyty forwarder shims
           Copy-Item dist/kyty/shims/* $libs -Force
 
-          # Copy Kyty GPU runtime, upscaler DLLs, presets, and build record
-          Get-ChildItem dist/kyty -File | Copy-Item -Destination $run -Force
+          # Copy Kyty GPU runtime, upscaler DLLs, presets, and build record (include hidden .astrobot-kyty.json)
+          Get-ChildItem dist/kyty -File -Force | Copy-Item -Destination $run -Force
           if (Test-Path dist/kyty/licenses) {
             Get-ChildItem dist/kyty/licenses -File | Copy-Item -Destination $licenses -Force
             Get-ChildItem dist/kyty/licenses -File | Copy-Item -Destination $run -Force
