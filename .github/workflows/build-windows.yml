@@ -52,7 +52,8 @@ jobs:
         run: |
           msbuild Tests/AstroHybrid.App.Tests/AstroHybrid.App.Tests.csproj /t:Restore,Rebuild /p:Configuration=Release /nologo /v:m
           if ($LASTEXITCODE -ne 0) { throw "WPF launcher test build failed" }
-          dotnet vstest Tests/AstroHybrid.App.Tests/bin/Release/AstroHybrid.App.Tests.dll
+          $vstest = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe"
+          & $vstest Tests/AstroHybrid.App.Tests/bin/Release/AstroHybrid.App.Tests.dll /Framework:Framework48
           if ($LASTEXITCODE -ne 0) { throw "WPF launcher tests failed" }
 
       - name: Stage launcher files
