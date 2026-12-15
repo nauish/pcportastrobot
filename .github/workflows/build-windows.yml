@@ -50,7 +50,9 @@ jobs:
       - name: Run WPF launcher unit tests
         shell: pwsh
         run: |
-          dotnet test Tests/AstroHybrid.App.Tests/AstroHybrid.App.Tests.csproj -c Release --nologo
+          msbuild Tests/AstroHybrid.App.Tests/AstroHybrid.App.Tests.csproj /t:Restore,Rebuild /p:Configuration=Release /nologo /v:m
+          if ($LASTEXITCODE -ne 0) { throw "WPF launcher test build failed" }
+          dotnet vstest Tests/AstroHybrid.App.Tests/bin/Release/AstroHybrid.App.Tests.dll
           if ($LASTEXITCODE -ne 0) { throw "WPF launcher tests failed" }
 
       - name: Stage launcher files
@@ -108,18 +110,19 @@ jobs:
         shell: pwsh
         run: |
           $root = (Get-Location).Path
-          $env:PATH = "$root\Tools\winlibs\mingw64\bin;C:\Program Files\Git\cmd;C:\Program Files\Git\usr\bin;$env:PATH"
-          $env:SSL_CERT_FILE = 'C:\Program Files\Git\mingw64\etc\ssl\certs\ca-bundle.crt'
+          $cmake = "C:\Program Files\CMake\bin\cmake.exe"
+          if (-not (Test-Path $cmake)) { $cmake = (Get-Command cmake).Source }
+          $env:PATH = "C:\Program Files\CMake\bin;$root\Tools\winlibs\mingw64\bin;C:\Program Files\Git\cmd;C:\Program Files\Git\usr\bin;$env:PATH"
           $py = (Get-Command python).Source -replace '\\', '/'
-          cmake -S Tools/AnyPS5 -B Build/anyps5 -G Ninja `
+          & $cmake -S Tools/AnyPS5 -B Build/anyps5 -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=gcc `
             -DCMAKE_CXX_COMPILER=g++ `
             "-DPython3_EXECUTABLE=$py"
           if ($LASTEXITCODE -ne 0) { throw "AnyPS5 configure failed" }
-          cmake --build Build/anyps5 --parallel
+          & $cmake --build Build/anyps5 --parallel
           if ($LASTEXITCODE -ne 0) { throw "AnyPS5 build failed" }
-          cmake --build Build/anyps5 --target libs --parallel
+          & $cmake --build Build/anyps5 --target libs --parallel
           if ($LASTEXITCODE -ne 0) { throw "AnyPS5 libs build failed" }
 
       - name: Stage AnyPS5 outputs
