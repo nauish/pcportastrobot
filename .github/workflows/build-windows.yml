@@ -194,19 +194,20 @@ jobs:
         shell: pwsh
         run: |
           $pin = '744705ee1df4b0acb1af382ff5c32ca4a20aa5f7'
-          git clone --filter=blob:none --no-checkout https://github.com/Jetsku/KytyPS5.git C:\kyty-src
-          git -C C:\kyty-src fetch --filter=blob:none origin $pin
-          git -C C:\kyty-src checkout -f $pin
-          git -C C:\kyty-src submodule update --init --recursive --depth 1 -j 8
+          # Clone into C:\kyty-src19 to match KYTY_PGO_SOURCE_DIR so anonymous-namespace hot functions keep full PGO coverage (+3-4% FPS).
+          git clone --filter=blob:none --no-checkout https://github.com/Jetsku/KytyPS5.git C:\kyty-src19
+          git -C C:\kyty-src19 fetch --filter=blob:none origin $pin
+          git -C C:\kyty-src19 checkout -f $pin
+          git -C C:\kyty-src19 submodule update --init --recursive --depth 1 -j 8
           $patches = @(Get-ChildItem -LiteralPath Source/kyty-hybrid -Filter '*.patch' -File | Sort-Object Name)
           foreach ($p in $patches) {
             Write-Host "== applying $($p.Name)"
-            git -C C:\kyty-src -c user.name=ci -c user.email=ci@localhost am --3way --keep-cr $p.FullName
+            git -C C:\kyty-src19 -c user.name=ci -c user.email=ci@localhost am --3way --keep-cr $p.FullName
             if ($LASTEXITCODE -ne 0) { throw "Patch failed: $($p.Name)" }
           }
-          Write-Host "Kyty patched tree: $(git -C C:\kyty-src rev-parse 'HEAD^{tree}')"
+          Write-Host "Kyty patched tree: $(git -C C:\kyty-src19 rev-parse 'HEAD^{tree}')"
 
-      - name: Configure and build kyty_gpu.dll (Release + ThinLTO + PGO + DLSS/FSR)
+      - name: Configure and build kyty_gpu.dll (Release + ThinLTO + PGO + x86-64-v3 + DLSS/FSR)
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 10
@@ -220,43 +221,43 @@ jobs:
           if exist "C:\ci-tools\fsr\Kits\FidelityFX" (
             set "EXTRA_CMAKE=%EXTRA_CMAKE% -DKYTY_FFX_SDK_DIR=%FFX_DIR%"
           )
-          cmake -S C:\kyty-src -B C:\kyty-build -G Ninja ^
+          cmake -S C:\kyty-src19 -B C:\ci-build\kyty-build -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_C_COMPILER=C:/ci-tools/llvm/bin/clang-cl.exe ^
             -DCMAKE_CXX_COMPILER=C:/ci-tools/llvm/bin/clang-cl.exe ^
             -DCMAKE_LINKER=C:/ci-tools/llvm/bin/lld-link.exe ^
             -DCMAKE_AR=C:/ci-tools/llvm/bin/llvm-lib.exe ^
             -DKYTY_BUILD_LAUNCHER=OFF -DKYTY_EMULATOR_IPO=ON -DKYTY_CP_DIAGNOSTICS=OFF ^
-            -DKYTY_PGO_USE=C:/kyty-src/tools/pgo/u59-int21-1.profdata ^
-            -DKYTY_BUILD_ORIGIN=Source -DKYTY_MARCH= ^
+            -DKYTY_PGO_USE=C:/kyty-src19/tools/pgo/u59-int21-1.profdata ^
+            -DKYTY_BUILD_ORIGIN=Source -DKYTY_MARCH=x86-64-v3 ^
             %EXTRA_CMAKE% || exit /b 11
-          powershell -NoProfile -ExecutionPolicy Bypass -File Tools\hybrid\record_kyty_build.ps1 -Command Begin -Source C:\kyty-src -Out C:\kyty-gpu || exit /b 13
-          cmake --build C:\kyty-build --target kyty_emulator --parallel || exit /b 12
-          python -I C:\kyty-src\tools\hybrid\build_kyty_gpu.py C:\kyty-build C:\kyty-gpu || exit /b 14
-          powershell -NoProfile -ExecutionPolicy Bypass -File Tools\hybrid\record_kyty_build.ps1 -Command Finish -Source C:\kyty-src -Out C:\kyty-gpu || exit /b 15
+          powershell -NoProfile -ExecutionPolicy Bypass -File Tools\hybrid\record_kyty_build.ps1 -Command Begin -Source C:\kyty-src19 -Out C:\ci-build\kyty-gpu || exit /b 13
+          cmake --build C:\ci-build\kyty-build --target kyty_emulator --parallel || exit /b 12
+          python -I C:\kyty-src19\tools\hybrid\build_kyty_gpu.py C:\ci-build\kyty-build C:\ci-build\kyty-gpu || exit /b 14
+          powershell -NoProfile -ExecutionPolicy Bypass -File Tools\hybrid\record_kyty_build.ps1 -Command Finish -Source C:\kyty-src19 -Out C:\ci-build\kyty-gpu || exit /b 15
 
       - name: Generate forwarder shims and stage Kyty + upscaler runtimes
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/kyty/shims, dist/kyty/PipelineLists, dist/kyty/licenses | Out-Null
-          Copy-Item C:\kyty-gpu\kyty_gpu.dll dist/kyty/
-          if (Test-Path C:\kyty-gpu\kyty_gpu.pdb) { Copy-Item C:\kyty-gpu\kyty_gpu.pdb dist/kyty/ }
-          Copy-Item C:\kyty-gpu\.astrobot-kyty.json dist/kyty/
+          Copy-Item C:\ci-build\kyty-gpu\kyty_gpu.dll dist/kyty/
+          if (Test-Path C:\ci-build\kyty-gpu\kyty_gpu.pdb) { Copy-Item C:\ci-build\kyty-gpu\kyty_gpu.pdb dist/kyty/ }
+          Copy-Item C:\ci-build\kyty-gpu\.astrobot-kyty.json dist/kyty/
 
           # Build the 3 Windows forwarder shims (libSceAgc.prx, libSceAgcDriver.prx, libSceVideoOut.prx)
-          python -I Tools/hybrid/build_shims_ci.py C:\kyty-src\src\hybrid\kytyGpuNids.inc C:\ci-tools\llvm\bin dist/kyty/shims
+          python -I Tools/hybrid/build_shims_ci.py C:\kyty-src19\src\hybrid\kytyGpuNids.inc C:\ci-tools\llvm\bin dist/kyty/shims
           if ($LASTEXITCODE -ne 0) { throw "Shim generation failed" }
           Remove-Item dist/kyty/shims/_shim_work -Recurse -Force
 
           # Stage u59-preset.json and u59-preset.cmd from Kyty
-          $preset = Get-ChildItem C:\kyty-src\tools -Filter "u59-preset.PPSA21567.json" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $preset = Get-ChildItem C:\kyty-src19\tools -Filter "u59-preset.PPSA21567.json" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($preset) {
             Copy-Item $preset.FullName dist/kyty/u59-preset.json
             python -c "import json, pathlib; p = json.loads(pathlib.Path('dist/kyty/u59-preset.json').read_text(encoding='utf-8')); lines = ['@rem Kyty engine preset'] + [f'if not defined {k} set \"{k}={v}\"' for k, v in p.items()]; pathlib.Path('dist/kyty/u59-preset.cmd').write_text('\r\n'.join(lines) + '\r\n', encoding='ascii')"
           }
 
           # Stage pipeline list from Kyty if present
-          Get-ChildItem C:\kyty-src -Filter "PPSA21567.kyplst" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {
+          Get-ChildItem C:\kyty-src19 -Filter "PPSA21567.kyplst" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {
             Copy-Item $_.FullName dist/kyty/PipelineLists/PPSA21567.kyplst
           }
 
