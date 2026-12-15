@@ -210,6 +210,10 @@ jobs:
       - name: Configure and build kyty_gpu.dll (Release + ThinLTO + PGO + x86-64-v3 + DLSS/FSR)
         shell: cmd
         run: |
+          if not exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" (
+            mkdir "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build" 2>nul
+            echo @call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" %%* > "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+          )
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 10
           set "PATH=C:\ci-tools\llvm\bin;%VULKAN_SDK%\Bin;%PATH%"
           set "SL_DIR=C:/ci-tools/streamline"
