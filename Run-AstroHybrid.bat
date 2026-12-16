@@ -53,7 +53,6 @@ if not "%ASTROHYBRID_CPU_OPT%"=="0" (
   if not defined KYTY_ASYNC_UPLOAD_TUNING set KYTY_ASYNC_UPLOAD_TUNING=3
   if not defined KYTY_BUFFER_GROWTH_RESERVE set KYTY_BUFFER_GROWTH_RESERVE=1
   if not defined KYTY_PIPELINE_CACHE_HIT_PROBE set KYTY_PIPELINE_CACHE_HIT_PROBE=1
-  if not defined KYTY_BINDING_MEMO_TWO_WAY set KYTY_BINDING_MEMO_TWO_WAY=1
 )
 rem Persistent shader and pipeline cache behaviour (verified 2026-11-08; see OVERNIGHT.md): without the title ID the
 rem hybrid never opened Kyty's caches and compiled shaders during play (100-117 ms hitches); with it, no

@@ -12,13 +12,13 @@ on:
       version:
         description: "Package version string (e.g. 1.2.41-cpu-opt.1)"
         required: false
-        default: "1.2.41-cpu-opt.1"
+        default: "1.2.41-cpu-opt.2"
 
 permissions:
   contents: write
 
 env:
-  PACKAGE_VERSION: ${{ inputs.version || '1.2.41-cpu-opt.1' }}
+  PACKAGE_VERSION: ${{ inputs.version || '1.2.41-cpu-opt.2' }}
 
 jobs:
   build-launcher-win:

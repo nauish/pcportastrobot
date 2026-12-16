@@ -1,18 +1,19 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 95d9e15565d3f5c941d864b064ca3c900beb136d Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 16 Dec 2026 16:36:07 +0800
 Subject: [PATCH] Disable KYTY_PIPELINE_SKIP when fast-first is active
 
 ---
  .../host_gpu/renderer/pipeline/pipelineCache.cpp         | 5 +++--
- .../host_gpu/renderer/pipeline/pipelineFastFirst.h       | 7 +++++++
+ .../host_gpu/renderer/pipeline/pipelineFastFirst.h       | 6 ++++++
  tests/PipelineFastFirstTests.cpp                         | 9 +++++++++
- 3 files changed, 19 insertions(+), 2 deletions(-)
+ 3 files changed, 18 insertions(+), 2 deletions(-)
 
 diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
-index ed4cf59..03b06f4 100644
+index 753a5e4f..34c45be0 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
 +++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
-@@ -5900,7 +5900,7 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+@@ -5928,7 +5928,7 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
  			m_fast_first = std::make_unique<FastFirstState>(*this);
  			PipelineCacheLog("Pipeline fast-first: new pipelines are built unoptimized and "
  			                 "optimized in the background (driver-cache probe: {}); pipeline "
@@ -21,25 +22,24 @@ index ed4cf59..03b06f4 100644
  			                 !m_fast_first->probe_supported ? "unsupported"
  			                 : m_fast_first->probe_all      ? "every pipeline"
  			                 : m_known != nullptr           ? "pipelines known to be cached"
-@@ -5909,7 +5909,8 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
- 	}
- 	const bool prefetch = (g_pipeline_prefetch.On() || EnvU64("KYTY_PIPELINE_PREFETCH_POOL", 0) != 0) &&
- 	                      m_library == nullptr && m_fast_first == nullptr;
--	const bool skip = EnvU64("KYTY_PIPELINE_SKIP", 0) != 0 && m_library == nullptr;
-+	const bool skip = PipelineSkipAllowed(EnvU64("KYTY_PIPELINE_SKIP", 0) != 0, m_library != nullptr,
-+	                                      m_fast_first != nullptr);
+@@ -5944,7 +5944,8 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
+ 	// that only change the picture are skipped while their pipeline builds, as with KYTY_PIPELINE_SKIP=1.
+ 	const char* skip_value = std::getenv("KYTY_PIPELINE_SKIP");
+ 	const bool  skip_auto  = skip_value != nullptr && std::strcmp(skip_value, "auto") == 0;
+-	const bool  skip       = (skip_auto || EnvU64("KYTY_PIPELINE_SKIP", 0) != 0) && m_library == nullptr;
++	const bool  skip       = PipelineSkipAllowed(skip_auto || EnvU64("KYTY_PIPELINE_SKIP", 0) != 0,
++	                                             m_library != nullptr, m_fast_first != nullptr);
  	if (prefetch || skip) {
  		const auto threads = skip ? std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_SKIP_THREADS", 3), 1, 8)
  		                          : std::clamp<uint64_t>(EnvU64("KYTY_PIPELINE_PREFETCH_THREADS", 2), 1, 4);
 diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
-index 009a466..afc738a 100644
+index c1469fa8..64714d42 100644
 --- a/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
 +++ b/src/graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h
-@@ -61,6 +61,13 @@ namespace Libs::Graphics {
- [[nodiscard]] inline bool PipelineFastFirstRequested(uint32_t vendor_id) {
- 	return FastFirstForVendor(std::getenv("KYTY_PIPELINE_FAST_FIRST"), vendor_id);
+@@ -95,6 +95,12 @@ namespace Libs::Graphics {
+ 	return !(hit_probe_enabled && driver_cache_loaded);
  }
-+
+ 
 +// KYTY_PIPELINE_SKIP drops draws while compiling full-optimized pipelines in the background.
 +// When graphics pipeline libraries or fast-first are active, new pipelines already build quickly
 +// without stalling the frame, so skipping draws only causes missing world/object geometry.
@@ -50,7 +50,7 @@ index 009a466..afc738a 100644
  	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
  	                                 std::chrono::steady_clock::now().time_since_epoch())
 diff --git a/tests/PipelineFastFirstTests.cpp b/tests/PipelineFastFirstTests.cpp
-index 89bbfe3..3a1c1cd 100644
+index 62ba9546..0c9a03c0 100644
 --- a/tests/PipelineFastFirstTests.cpp
 +++ b/tests/PipelineFastFirstTests.cpp
 @@ -33,6 +33,15 @@ int main() {
@@ -70,5 +70,5 @@ index 89bbfe3..3a1c1cd 100644
  	{
  		FastFirstRetireList<int> list;
 -- 
-2.56.1.windows.2
+2.54.0 (Apple Git-157)
 
